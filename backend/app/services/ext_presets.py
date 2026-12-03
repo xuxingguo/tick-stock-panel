@@ -16,12 +16,13 @@
     限制 — 存活表的出厂配方升级必须继续送达。
   - 拉取失败只记 warning, 不阻断启动 (保持「没数据也能跑」)。
 
-数据来源 (概念/行业共用 fuyao 同花顺指数接口):
-  - 板块清单: /api/a-share-index/catalog/ths-index-list (tag=cn_concept / industry)
-  - 板块成分: /api/a-share-index/constituents/ths-stock-list (单板块一次)
-  接口方向为「板块→股票」, fanout 反转为「股票→板块名清单」。
-  鉴权复用 fuyao 行情插件同一凭据 (auth.key_ref = fuyao_api_key), 用户只需
-  在一处填 Key。全量约 390+320 次成分股调用, 8 并发可承受。
+数据来源 (概念/行业共用新浪财经板块接口, 免 Key, 由本地适配服务转发):
+  - 板块清单: http://127.0.0.1:3023/api/a-share-index/catalog/ths-index-list?tag=...
+  - 板块成分: http://127.0.0.1:3023/api/a-share-index/constituents/ths-stock-list (单板块一次)
+  适配服务源码 tools/sina-source/sector_source.py, 契约刻意对齐 fuyao, 换源只需换 URL。
+  该服务把新浪的 sh600000 转成 TSP 内部格式 600000.SH (normalize_symbol 不认带字母前缀)。
+  概念取新浪「概念板块」213 项, 行业取「申万二级」131 项。
+  如已有 fuyao 同花顺 Key, 把 URL 换回 _FUYAO_* 即可, 无需改任何其他代码。
 
 接入点: app.main.lifespan → ensure_builtin_presets(store.data_dir)
 """
@@ -41,9 +42,24 @@ from app.services.fs_utils import atomic_write_text
 logger = logging.getLogger(__name__)
 
 # fuyao 同花顺指数接口 (鉴权 X-api-key, 信封 {code, message, data:{item:[...]}})
+# 保留常量: 有 fuyao_api_key 的用户可把出厂 URL 换回它, 契约与本地方案一致
 _FUYAO_BASE = "https://fuyao.aicubes.cn"
 _FUYAO_CATALOG_PATH = "/api/a-share-index/catalog/ths-index-list"
 _FUYAO_CONSTITUENTS_PATH = "/api/a-share-index/constituents/ths-stock-list"
+
+# 新浪财经板块适配服务 (tools/sina-source/sector_source.py, 端口 3023)
+# 免 Key、免鉴权; 契约与 fuyao 完全对齐, 路径同名, 只是域名不同
+_SINA_SECTOR_BASE = "http://127.0.0.1:3023"
+_SINA_CATALOG_PATH = "/api/a-share-index/catalog/ths-index-list"
+_SINA_CONSTITUENTS_PATH = "/api/a-share-index/constituents/ths-stock-list"
+# 概念/行业各自的 tag (决定取新浪板块树里的哪个分类)
+_SINA_TAG_CONCEPT = "cn_concept"   # 新浪「概念板块」213 项
+_SINA_TAG_INDUSTRY = "industry"    # 新浪「申万二级」131 项
+# 成分股逐板块拉取: 概念 213 + 行业 131 次调用, 适配服务内部已限并发
+_SINA_CONCURRENCY = 6
+_SINA_TIMEOUT_S = 30.0
+_SINA_BOARD_RETRIES = 2
+
 # 成分股逐板块拉取: 全量 710 次调用, 8 并发 + 单板块失败重试 1 次 (实测无 429)
 _FUYAO_CONCURRENCY = 8
 _FUYAO_TIMEOUT_S = 20.0
@@ -84,19 +100,18 @@ def _concept_preset() -> ExtConfig:
             ExtField("股票简称", "string", "股票简称"),
             ExtField("所属概念", "string", "所属概念"),
         ],
-        description="同花顺概念分类 (fuyao 同花顺指数接口; 拉取配方见「拉取」页, 可照抄接自有源)",
+        description="同花顺概念分类 (新浪财经板块接口, 免 Key; fuyao 版见适配服务 README)",
         symbol_map={"type": "mapped", "col": "股票代码"},
         code_map={"type": "computed", "from": "symbol", "method": "strip_exchange"},
         pull=PullConfig(
-            url=f"{_FUYAO_BASE}{_FUYAO_CATALOG_PATH}?tag=cn_concept",
+            url=f"{_SINA_SECTOR_BASE}{_SINA_CATALOG_PATH}?tag={_SINA_TAG_CONCEPT}",
             method="GET",
             response_path="data.item",
-            auth=_fuyao_auth(),
-            timeout_seconds=int(_FUYAO_TIMEOUT_S),
+            timeout_seconds=int(_SINA_TIMEOUT_S),
             schedule_minutes=1440,
             enabled=True,
             fanout={
-                "url": f"{_FUYAO_BASE}{_FUYAO_CONSTITUENTS_PATH}",
+                "url": f"{_SINA_SECTOR_BASE}{_SINA_CONSTITUENTS_PATH}",
                 "param": "thscode",
                 "id_field": "thscode",
                 "label_field": "name",
@@ -107,8 +122,8 @@ def _concept_preset() -> ExtConfig:
                 "name_col": "股票简称",
                 "value_col": "所属概念",
                 "separator": ";",
-                "concurrency": _FUYAO_CONCURRENCY,
-                "retries": _FUYAO_BOARD_RETRIES,
+                "concurrency": _SINA_CONCURRENCY,
+                "retries": _SINA_BOARD_RETRIES,
             },
         ),
     )
@@ -131,19 +146,18 @@ def _industry_preset() -> ExtConfig:
             ExtField("股票简称", "string", "股票简称"),
             ExtField("所属同花顺行业", "string", "所属同花顺行业"),
         ],
-        description="同花顺行业分类 (fuyao 同花顺指数接口, 扁平板块无层级; 拉取配方见「拉取」页)",
+        description="同花顺行业分类 (新浪财经板块接口·申万二级, 免 Key; 扁平板块无层级)",
         symbol_map={"type": "mapped", "col": "股票代码"},
         code_map={"type": "computed", "from": "symbol", "method": "strip_exchange"},
         pull=PullConfig(
-            url=f"{_FUYAO_BASE}{_FUYAO_CATALOG_PATH}?tag=industry",
+            url=f"{_SINA_SECTOR_BASE}{_SINA_CATALOG_PATH}?tag={_SINA_TAG_INDUSTRY}",
             method="GET",
             response_path="data.item",
-            auth=_fuyao_auth(),
-            timeout_seconds=int(_FUYAO_TIMEOUT_S),
+            timeout_seconds=int(_SINA_TIMEOUT_S),
             schedule_minutes=1440,
             enabled=True,
             fanout={
-                "url": f"{_FUYAO_BASE}{_FUYAO_CONSTITUENTS_PATH}",
+                "url": f"{_SINA_SECTOR_BASE}{_SINA_CONSTITUENTS_PATH}",
                 "param": "thscode",
                 "id_field": "thscode",
                 "label_field": "name",
@@ -154,8 +168,8 @@ def _industry_preset() -> ExtConfig:
                 "name_col": "股票简称",
                 "value_col": "所属同花顺行业",
                 "separator": "-",
-                "concurrency": _FUYAO_CONCURRENCY,
-                "retries": _FUYAO_BOARD_RETRIES,
+                "concurrency": _SINA_CONCURRENCY,
+                "retries": _SINA_BOARD_RETRIES,
             },
         ),
     )
@@ -199,16 +213,16 @@ def _is_retired_factory_pull(config_id: str, pull: PullConfig | None) -> bool:
 
     True 的三种情形:
       - pull 为 None / 空 URL: 出厂空壳 (#199 之后、本次改动之前的形态)
-      - URL 命中历代出厂源, 且未带 fanout (换源前的种子源 / 只有目录的过渡配方)
-    用户自定义过 URL 或已带 fanout 的配置一律 False (绝不覆盖)。
+      - URL 命中历代出厂源 (含带 fanout 的完整旧配方): 换源后需要整体替换
+    用户自定义过 URL 的配置一律 False (绝不覆盖用户数据源)。
     """
     if pull is None:
         return True
     url = (pull.url or "").strip()
     if not url:
         return True   # 空 URL 的空壳配置: 由出厂空壳演进而来, 需补齐
-    if pull.fanout:
-        return False  # 已带两级配方 (当前形态或用户自建), 不碰
+    # 带 fanout 也要比对 URL: 换源 (fuyao → 新浪适配服务) 后老配方必须升级,
+    # 否则用户永远停在需要 Key 的旧源上。用户自建源 URL 不在退休列表, 安全。
     return any(url == retired["url"] for retired in _RETIRED_FACTORY_PULLS.get(config_id, ()))
 
 

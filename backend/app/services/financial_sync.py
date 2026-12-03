@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
@@ -411,6 +412,14 @@ class FinancialScheduler:
 
     async def _run_loop(self) -> None:
         """每周执行一次 metrics 同步。"""
+        # 自动同步总开关: 置 0 时整个循环直接退出, 只有手动触发 (接口/按钮) 才同步。
+        # 场景: 财务数据已同步完只想读, 或数据源适配服务没常驻 (自动同步会不断失败重试)。
+        if os.environ.get("TSP_FINANCIAL_AUTO_SYNC", "1").strip().lower() in ("0", "false", "no", "off"):
+            logger.info(
+                "FinancialScheduler: 自动同步已关闭 (TSP_FINANCIAL_AUTO_SYNC=0), "
+                "仅手动触发时同步"
+            )
+            return
         try:
             while self._running:
                 # 首次启动等 60s, 之后每 7 天执行一次
