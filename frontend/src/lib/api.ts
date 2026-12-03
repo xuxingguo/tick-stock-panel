@@ -1222,6 +1222,34 @@ export interface Lot {
   created_at?: string
 }
 
+/** 持仓导入的差异条目: 券商表格解析后与现有批次对比的单只结果 */
+export type LotImportAction = 'create' | 'update' | 'unchanged' | 'delete' | 'conflict' | 'keep'
+
+export interface LotImportItem {
+  symbol: string
+  name: string
+  qty: number
+  cost_price: number
+  prev_qty: number | null
+  prev_cost: number | null
+  action: LotImportAction
+  lot_id?: string
+  note?: string
+}
+
+export interface LotImportResult {
+  ok: boolean
+  dry_run: boolean
+  mode: string
+  parsed?: number
+  items: LotImportItem[]
+  summary: Partial<Record<LotImportAction, number>>
+  skipped: { raw: string; symbol?: string; reason: string }[]
+  note?: string
+  errors?: { symbol: string; action: string; error: string }[]
+  executed?: { create: number; update: number; delete: number }
+}
+
 // ===== Paper (虚拟账户/模拟盘) =====
 /** 多账户: 追加 ?account= 查询参数 (缺省账户由后端 default 兜底)。 */
 function accUrl(base: string, account?: string): string {
@@ -5189,6 +5217,13 @@ export const api = {
 
   lotDelete: (id: string) =>
     request<{ ok: boolean }>(`/api/lots/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+
+  /** 持仓表格文本导入: dry_run=true 只返回差异预览, 不落盘 */
+  lotImport: (payload: { text: string; mode?: 'sync' | 'merge'; dry_run?: boolean; default_stop_pct?: number }) =>
+    request<LotImportResult>('/api/lots/import', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
 
   // ===== Paper (虚拟账户/模拟盘: 虚拟资金 + 真实行情价格模拟撮合, 多账户) =====
   paperAccounts: () =>

@@ -1526,6 +1526,10 @@ _UI_PREFS_KEYS = (
     "nav_groups",
     # AI 助手悬浮球显隐 (assistant.fab.enabled 的后端副本) — 同样受端口漂移影响
     "assistant_fab_enabled",
+    # 持仓提醒·账户汇总 (可用金额 / 总资产手工覆盖值) — 换端口后不该丢
+    "lots_cash_available",
+    "lots_total_assets",
+    "lots_total_manual",
     # JSON 文本沿用标量契约，保存统一策略池的 ID 顺序与显式空选择。
     "strategy_pool",
     "theme",

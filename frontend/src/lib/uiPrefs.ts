@@ -48,6 +48,10 @@ const SPECS: { ls: string; remote: string; codec: Codec }[] = [
   // 保留 JSON 文本，兼容后端界面偏好只接收标量的契约。
   { ls: 'strategy-pool', remote: 'strategy_pool', codec: 'string' },
   { ls: 'tf-theme', remote: 'theme', codec: 'string' },
+  // 持仓提醒·账户汇总: 可用金额与总资产的手工覆盖值 (换端口不丢, 随配置备份迁移)
+  { ls: 'lots_cash_available', remote: 'lots_cash_available', codec: 'float' },
+  { ls: 'lots_total_assets', remote: 'lots_total_assets', codec: 'float' },
+  { ls: 'lots_total_manual', remote: 'lots_total_manual', codec: 'bool01' },
 ]
 
 const BY_LS = new Map(SPECS.map(s => [s.ls, s]))

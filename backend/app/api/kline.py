@@ -1,6 +1,7 @@
 """K 线 / 同步 API。"""
 from __future__ import annotations
 
+import contextlib
 import gzip
 import json
 import logging
@@ -1402,6 +1403,45 @@ def sync_batch(
         # 不再"回填显示成功、实际全库 0 行"
         resp["zero_row_symbols"] = zero
     return resp
+
+
+@router.post("/sync_etf")
+def sync_etf(
+    request: Request,
+    days: int = Query(365, ge=30, le=2000),
+    symbols: Optional[list[str]] = None,
+):
+    """手动同步 ETF 日K (写入独立的 kline_etf_daily / kline_etf_enriched)。
+
+    日常流水线的 ETF 分支由 preferences.pipeline_pull_etf 开关控制 (默认关闭,
+    标的多、首次慢), 而「持仓提醒里加 ETF 批次」只依赖少数几只 ETF 的行情 ——
+    用这个入口可以按需补齐, 不必为了一只 ETF 打开整条流水线。
+
+    symbols 省略 = 全市场 ETF 维表内所有标的; 指定则只拉这些 (适合单只补数)。
+    """
+    from datetime import datetime
+
+    from app.services import index_sync
+
+    repo = request.app.state.repo
+    capset = request.app.state.capabilities
+    end_time = datetime.now()
+    start_time = end_time - timedelta(days=days)
+    try:
+        written = index_sync.sync_and_persist_etf_daily(
+            repo,
+            capset,
+            start_date=start_time,
+            end_date=end_time,
+            symbols_override=sorted({s for s in symbols if s}) if symbols else None,
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("ETF 日K手动同步失败: %s", exc)
+        raise HTTPException(status_code=502, detail=f"ETF 同步失败: {exc}") from exc
+    # 首次同步前 kline_etf_* 无 parquet, 启动时视图没建立, 必须刷新才能查询
+    with contextlib.suppress(Exception):
+        repo.refresh_index_views()
+    return {"rows_written": written, "days": days, "all": not symbols}
 
 
 @router.post("/refresh_views")

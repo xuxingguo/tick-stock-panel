@@ -7,6 +7,7 @@ set "FRONTEND_PORT=3011"
 set "SOURCE_PORT=3021"
 set "SINA_PORT=3022"
 set "SECTOR_PORT=3023"
+set "LHB_PORT=3024"
 
 echo stopping Tick Stock Panel ...
 
@@ -22,6 +23,11 @@ for /f "tokens=5" %%p in ('netstat -ano ^| findstr ":%SINA_PORT%" ^| findstr "LI
 
 for /f "tokens=5" %%p in ('netstat -ano ^| findstr ":%SECTOR_PORT%" ^| findstr "LISTENING"') do (
     echo   kill sina sector src pid %%p
+    taskkill /F /T /PID %%p >nul 2>&1
+)
+
+for /f "tokens=5" %%p in ('netstat -ano ^| findstr ":%LHB_PORT%" ^| findstr "LISTENING"') do (
+    echo   kill eastmoney lhb src pid %%p
     taskkill /F /T /PID %%p >nul 2>&1
 )
 

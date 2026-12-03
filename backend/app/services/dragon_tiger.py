@@ -22,6 +22,7 @@ from datetime import date as date_cls
 from pathlib import Path
 
 from app.market_time import cn_today
+from app.services.lhb_eastmoney import EastmoneyDragonTiger, EmLhbError
 
 logger = logging.getLogger(__name__)
 
@@ -67,18 +68,46 @@ def _prev_trading_day(data_dir: Path, d: date_cls) -> date_cls | None:
     return max(earlier) if earlier else None
 
 
-def _provider():
-    from app.data_providers import custom as custom_sources
+def _providers() -> list:
+    """按优先级返回可用源: fuyao(同花顺特色数据) 优先, 东财兜底。
 
-    if not custom_sources.is_custom_provider("fuyao"):
-        return None
-    return custom_sources.get_provider("fuyao")
+    fuyao 未配置时直接只用东财; 已配置但取数失败(如 key 过期)时由
+    _fetch_boards_any 逐个降级, 保证复盘页龙虎榜不因单一源失效而空掉。
+    """
+    out: list = []
+    try:
+        from app.data_providers import custom as custom_sources
+
+        if custom_sources.is_custom_provider("fuyao"):
+            out.append(custom_sources.get_provider("fuyao"))
+    except Exception as exc:  # noqa: BLE001 — provider 注册表异常不应阻断降级
+        logger.warning("fuyao provider 不可用, 降级东财龙虎榜: %s", exc)
+    out.append(EastmoneyDragonTiger())
+    return out
 
 
-def _fetch_boards(provider, d: date_cls) -> dict:
-    """三榜取齐。任一榜失败抛 FuyaoError (整日失败, 不留半套缓存)。"""
+def _fetch_boards_any(providers: list, d: date_cls | None) -> dict:
+    """按优先级逐个源取三榜（整日同源，避免三榜来自不同数据源）。全部失败抛最后一个错误。"""
+    from app.plugins.fuyao.client import FuyaoError
+
+    last: Exception | None = None
+    for provider in providers:
+        try:
+            return _fetch_boards(provider, d)
+        except (FuyaoError, EmLhbError) as exc:
+            last = exc
+            logger.info(
+                "龙虎榜源 %s 取 %s 失败, 尝试下一个: %s",
+                getattr(provider, "name", type(provider).__name__), d, exc,
+            )
+    raise last if last is not None else EmLhbError("无可用龙虎榜数据源")
+
+
+def _fetch_boards(provider, d: date_cls | None) -> dict:
+    """三榜取齐。任一榜失败抛源错误 (整日失败, 不留半套缓存)。"""
+    iso = d.isoformat() if d is not None else None
     return {
-        bt: _boards_of(provider, bt, d.isoformat()) for bt in _BOARDS
+        bt: _boards_of(provider, bt, iso) for bt in _BOARDS
     }
 
 
@@ -204,9 +233,11 @@ def get_dragon_tiger(data_dir: Path, target: date_cls | None = None) -> dict:
     """取龙虎榜 (三榜)。返回给前端的统一容器。
 
     state: ok (正常) | fallback_prev (当日未发布, 已回退上一期并带上一期数据)
-          | source_unavailable (未配置 fuyao) | no_data (拉取失败)
+          | source_unavailable (无任何可用源) | no_data (拉取失败)
+
+    数据源按优先级: fuyao(同花顺特色数据) → 东财(本机 3024 适配服务)。
     """
-    # 无目标日 → 最近本地交易日 (走缓存判定; 本地无任何分区才让 fuyao 自取默认)
+    # 无目标日 → 最近本地交易日 (走缓存判定; 本地无任何分区才让源自取默认)
     if target is None:
         days = _local_trading_days(data_dir)
         target = max(days) if days else None
@@ -219,16 +250,16 @@ def get_dragon_tiger(data_dir: Path, target: date_cls | None = None) -> dict:
         if cached is not None:
             return cached
 
-    provider = _provider()
-    if provider is None:
+    providers = _providers()
+    if not providers:
         return {"state": "source_unavailable"}
 
     from app.plugins.fuyao.client import FuyaoError
 
-    # 日期未知 (target=None / 本地无分区) → 省略 date 让 fuyao 取最近已发布交易日
+    # 日期未知 (target=None / 本地无分区) → 省略 date 让数据源自取最近已发布交易日
     explicit = trade_date.isoformat() if trade_date is not None else None
     try:
-        raw = {bt: _boards_of(provider, bt, explicit) for bt in _BOARDS}
+        raw = _fetch_boards_any(providers, trade_date)
         try:
             actual = date_cls.fromisoformat(str(raw["all"].get("trade_date")))
         except ValueError:
@@ -244,7 +275,7 @@ def get_dragon_tiger(data_dir: Path, target: date_cls | None = None) -> dict:
             with contextlib.suppress(OSError):
                 _store_cache(_cache_path(data_dir, actual), payload)
         return payload
-    except FuyaoError as e:
+    except (FuyaoError, EmLhbError) as e:
         # 显式日期失败 (当日未发布 / 边界日) → 回退上一交易日一次
         if trade_date is not None:
             prev = _prev_trading_day(data_dir, trade_date)
@@ -256,7 +287,7 @@ def get_dragon_tiger(data_dir: Path, target: date_cls | None = None) -> dict:
                         base.pop("state", None)
                         return {**base, "state": "fallback_prev",
                                 "requested_date": explicit}
-                    raw_prev = _fetch_boards(provider, prev)
+                    raw_prev = _fetch_boards_any(providers, prev)
                     base = {
                         "requested_date": prev.isoformat(),
                         "trade_date": prev.isoformat(),
@@ -266,7 +297,7 @@ def get_dragon_tiger(data_dir: Path, target: date_cls | None = None) -> dict:
                         _store_cache(_cache_path(data_dir, prev), {**base, "state": "ok"})
                     return {**base, "state": "fallback_prev",
                             "requested_date": explicit}
-                except FuyaoError:
+                except (FuyaoError, EmLhbError):
                     pass
         logger.warning("龙虎榜拉取失败: %s", e)
         return {"state": "no_data", "message": str(e)}
